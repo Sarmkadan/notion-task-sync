@@ -34,10 +34,13 @@ public class LocalFileService
 
     /// <summary>
     /// Saves a task to a local Markdown file.
-    /// Creates or overwrites the file with task metadata and content.
+    /// Rewrites the file already linked through <see cref="Task.LocalFilePath"/> when it lies inside the base directory.
+    /// Otherwise the file is named after the sanitized title; if that file belongs to a different task
+    /// (or its ID cannot be read), a suffix of the first 8 hex digits of <see cref="Task.Id"/> is appended instead of overwriting it.
     /// </summary>
     /// <param name="task">The task to save.</param>
     /// <returns>A task representing the asynchronous save operation.</returns>
+    /// <exception cref="LocalFileException">Thrown when the target path would resolve outside the base directory or the write fails.</exception>
     public async global::System.Threading.Tasks.Task SaveTaskAsync(Task task)
     {
         if (!task.Validate())
@@ -47,8 +50,7 @@ public class LocalFileService
         {
             EnsureDirectoryExists();
 
-            var fileName = SanitizeFileName(task.Title);
-            var filePath = Path.Combine(_basePath, $"{fileName}{FileExtension}");
+            var filePath = ResolveTaskFilePath(task);
 
             var content = FormatTaskAsMarkdown(task);
 
@@ -401,6 +403,74 @@ public class LocalFileService
         var colonIndex = line.IndexOf(':', markerIndex + marker.Length);
 
         return colonIndex < 0 ? string.Empty : line.Substring(colonIndex + 1).Trim();
+    }
+
+    /// <summary>
+    /// Chooses the file a task is written to. Reuses <see cref="Task.LocalFilePath"/> when it is inside the base
+    /// directory, otherwise derives a name from the title and disambiguates it with the task ID when another task owns the file.
+    /// </summary>
+    /// <param name="task">The task being saved.</param>
+    /// <returns>The full or base-relative path to write to.</returns>
+    private string ResolveTaskFilePath(Task task)
+    {
+        if (!string.IsNullOrWhiteSpace(task.LocalFilePath) && IsInsideBasePath(task.LocalFilePath))
+            return task.LocalFilePath;
+
+        var baseName = SanitizeFileName(task.Title);
+        var filePath = Path.Combine(_basePath, $"{baseName}{FileExtension}");
+
+        if (File.Exists(filePath) && !IsOwnedBy(filePath, task.Id))
+        {
+            var shortId = task.Id.ToString("N")[..8];
+            filePath = Path.Combine(_basePath, $"{baseName}-{shortId}{FileExtension}");
+        }
+
+        if (!IsInsideBasePath(filePath))
+            throw new LocalFileException($"Resolved task path '{filePath}' is outside the base directory")
+            {
+                FilePath = filePath
+            };
+
+        return filePath;
+    }
+
+    /// <summary>
+    /// Returns true when the <c>ID</c> metadata line of an existing task file equals the given task ID.
+    /// Files without a readable ID are treated as not owned, so they are never overwritten.
+    /// </summary>
+    private static bool IsOwnedBy(string filePath, Guid taskId)
+    {
+        foreach (var line in File.ReadLines(filePath))
+        {
+            if (line.StartsWith("## Description", StringComparison.Ordinal))
+                break;
+
+            if (line.StartsWith("- **ID**:", StringComparison.Ordinal))
+                return Guid.TryParse(GetMetadataValue(line, "ID"), out var ownerId) && ownerId == taskId;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Checks that a path resolves to a location inside the base directory.
+    /// </summary>
+    /// <param name="path">The path to check.</param>
+    /// <returns>True when the full path is under the full base path; false if either path cannot be resolved.</returns>
+    private bool IsInsideBasePath(string path)
+    {
+        try
+        {
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            var baseFullPath = Path.GetFullPath(_basePath)
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+
+            return Path.GetFullPath(path).StartsWith(baseFullPath, comparison);
+        }
+        catch (ArgumentException)
+        {
+            return false;
+        }
     }
 
     /// <summary>

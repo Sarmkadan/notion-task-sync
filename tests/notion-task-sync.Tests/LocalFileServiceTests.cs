@@ -315,10 +315,10 @@ public class LocalFileServiceTests : IDisposable
     }
 
     /// <summary>
-    /// Tests that <see cref="LocalFileService.SaveTaskAsync"/> overwrites an existing file when saving a task with the same title as a previously saved task.
+    /// Tests that two different tasks with the same title are written to two files, and both load back intact.
     /// </summary>
     [Fact]
-    public async Task SaveTaskAsync_WithSameTitle_OverwritesExistingFile()
+    public async Task SaveTaskAsync_WithSameTitleDifferentIds_WritesTwoFilesAndBothLoad()
     {
         // Arrange
         var task1 = new DomainTask
@@ -343,13 +343,120 @@ public class LocalFileServiceTests : IDisposable
         await _fileService.SaveTaskAsync(task1);
         await _fileService.SaveTaskAsync(task2);
 
-        var files = Directory.GetFiles(_testDirectory);
+        var loaded = await _fileService.LoadAllTasksAsync();
 
         // Assert
-        files.Should().HaveCount(1);
-        var content = await File.ReadAllTextAsync(files[0]);
-        content.Should().Contain("Version 2");
-        content.Should().NotContain("Version 1");
+        Directory.GetFiles(_testDirectory).Should().HaveCount(2);
+        task1.LocalFilePath.Should().NotBe(task2.LocalFilePath);
+        task2.LocalFilePath.Should().EndWith($"-{task2.Id.ToString("N")[..8]}.md");
+        loaded.Should().HaveCount(2);
+        loaded.Select(t => t.Description).Should().BeEquivalentTo(new[] { "Version 1", "Version 2" });
+    }
+
+    /// <summary>
+    /// Tests that titles differing only by characters removed during sanitization ("A/B" and "AB") do not overwrite each other.
+    /// </summary>
+    [Fact]
+    public async Task SaveTaskAsync_WithTitlesThatSanitizeToSameName_WritesTwoFiles()
+    {
+        // Arrange
+        var task1 = new DomainTask { Id = Guid.NewGuid(), Title = "A/B", Description = "Slash", CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow };
+        var task2 = new DomainTask { Id = Guid.NewGuid(), Title = "AB", Description = "Plain", CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow };
+
+        // Act
+        await _fileService.SaveTaskAsync(task1);
+        await _fileService.SaveTaskAsync(task2);
+
+        var loaded = await _fileService.LoadAllTasksAsync();
+
+        // Assert
+        Directory.GetFiles(_testDirectory).Should().HaveCount(2);
+        loaded.Select(t => t.Description).Should().BeEquivalentTo(new[] { "Slash", "Plain" });
+    }
+
+    /// <summary>
+    /// Tests that re-saving the same task keeps the path it was already written to, instead of adding a suffixed copy.
+    /// </summary>
+    [Fact]
+    public async Task SaveTaskAsync_WhenResavingSameTask_KeepsLocalFilePath()
+    {
+        // Arrange
+        var task = new DomainTask { Id = Guid.NewGuid(), Title = "Stable", Description = "v1", CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow };
+        await _fileService.SaveTaskAsync(task);
+        var firstPath = task.LocalFilePath;
+
+        // Act
+        task.Description = "v2";
+        await _fileService.SaveTaskAsync(task);
+
+        // Assert
+        task.LocalFilePath.Should().Be(firstPath);
+        Directory.GetFiles(_testDirectory).Should().HaveCount(1);
+        (await File.ReadAllTextAsync(firstPath!)).Should().Contain("v2");
+    }
+
+    /// <summary>
+    /// Tests that a second task with the same title does not overwrite a file that has no readable task ID.
+    /// </summary>
+    [Fact]
+    public async Task SaveTaskAsync_WhenExistingFileHasNoTaskId_DoesNotOverwriteIt()
+    {
+        // Arrange
+        var userFile = Path.Combine(_testDirectory, "Handwritten.md");
+        await File.WriteAllTextAsync(userFile, "# Handwritten\n\nKeep me\n");
+        var task = new DomainTask { Id = Guid.NewGuid(), Title = "Handwritten", CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow };
+
+        // Act
+        await _fileService.SaveTaskAsync(task);
+
+        // Assert
+        (await File.ReadAllTextAsync(userFile)).Should().Be("# Handwritten\n\nKeep me\n");
+        task.LocalFilePath.Should().NotBe(userFile);
+        File.Exists(task.LocalFilePath!).Should().BeTrue();
+    }
+
+    /// <summary>
+    /// Tests that a title containing path traversal segments is written inside the base directory and nowhere else.
+    /// </summary>
+    [Fact]
+    public async Task SaveTaskAsync_WithTraversalInTitle_StaysInsideBaseDirectory()
+    {
+        // Arrange
+        var task = new DomainTask { Id = Guid.NewGuid(), Title = "../../etc/x", CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow };
+
+        // Act
+        await _fileService.SaveTaskAsync(task);
+
+        // Assert
+        var fullPath = Path.GetFullPath(task.LocalFilePath!);
+        Path.GetDirectoryName(fullPath).Should().Be(Path.GetFullPath(_testDirectory));
+        Directory.GetFiles(_testDirectory).Should().HaveCount(1);
+    }
+
+    /// <summary>
+    /// Tests that a stored <see cref="DomainTask.LocalFilePath"/> outside the base directory is not reused as a write target.
+    /// </summary>
+    [Fact]
+    public async Task SaveTaskAsync_WithLocalFilePathOutsideBaseDirectory_WritesInsideBaseDirectory()
+    {
+        // Arrange
+        var outside = Path.Combine(Path.GetTempPath(), $"outside_{Guid.NewGuid()}.md");
+        var task = new DomainTask { Id = Guid.NewGuid(), Title = "Escapee", LocalFilePath = outside, CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow };
+
+        // Act
+        try
+        {
+            await _fileService.SaveTaskAsync(task);
+
+            // Assert
+            File.Exists(outside).Should().BeFalse();
+            Path.GetDirectoryName(Path.GetFullPath(task.LocalFilePath!)).Should().Be(Path.GetFullPath(_testDirectory));
+        }
+        finally
+        {
+            if (File.Exists(outside))
+                File.Delete(outside);
+        }
     }
 
     /// <summary>
