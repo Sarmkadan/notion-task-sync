@@ -86,45 +86,44 @@ public sealed class CryptoHelper
         if (string.IsNullOrEmpty(data) || string.IsNullOrEmpty(key))
             return string.Empty;
 
-        var keyBytes = Encoding.UTF8.GetBytes(key);
-        var dataBytes = Encoding.UTF8.GetBytes(data);
-        var signedBytes = HMACSHA256.HashData(keyBytes, dataBytes);
+        var signedBytes = ComputeHmacSha256Bytes(data, key);
         return Convert.ToBase64String(signedBytes);
     }
 
     /// <summary>
     /// Verifies an HMAC‑SHA256 signature.
-    /// Checks if data hasn't been tampered with.
+    /// Checks if data hasn't been tampered with. The signature is Base64; it is decoded and compared
+    /// as bytes in constant time. Returns <c>false</c> (never throws) if <paramref name="data"/>,
+    /// <paramref name="signature"/> or <paramref name="key"/> is null or empty, or if the signature is not valid Base64.
     /// </summary>
     public static bool VerifyHmacSha256(string data, string signature, string key)
     {
-        var computed = ComputeHmacSha256(data, key);
-        // Use constant-time comparison to prevent timing attacks
-        return ConstantTimeEquals(computed, signature);
+        if (string.IsNullOrEmpty(data) || string.IsNullOrEmpty(signature) || string.IsNullOrEmpty(key))
+            return false;
+
+        byte[] providedBytes;
+        try
+        {
+            providedBytes = Convert.FromBase64String(signature);
+        }
+        catch (FormatException)
+        {
+            return false;
+        }
+
+        var expectedBytes = ComputeHmacSha256Bytes(data, key);
+        return CryptographicOperations.FixedTimeEquals(expectedBytes, providedBytes);
     }
 
     /// <summary>
-    /// Constant-time string comparison to prevent timing attacks.
-    /// Always takes the same amount of time regardless of match position.
+    /// Computes the raw HMAC‑SHA256 bytes of <paramref name="data"/> with <paramref name="key"/>.
+    /// Inputs must already be validated as non-empty.
     /// </summary>
-    private static bool ConstantTimeEquals(string a, string b)
+    private static byte[] ComputeHmacSha256Bytes(string data, string key)
     {
-        if (string.IsNullOrEmpty(a) && string.IsNullOrEmpty(b))
-            return true;
-
-        if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b))
-            return false;
-
-        if (a.Length != b.Length)
-            return false;
-
-        var result = 0;
-        for (int i = 0; i < a.Length; i++)
-        {
-            result |= a[i] ^ b[i];
-        }
-
-        return result == 0;
+        var keyBytes = Encoding.UTF8.GetBytes(key);
+        var dataBytes = Encoding.UTF8.GetBytes(data);
+        return HMACSHA256.HashData(keyBytes, dataBytes);
     }
 
     /// <summary>

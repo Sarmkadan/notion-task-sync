@@ -135,4 +135,77 @@ public class CryptoHelperTests
         // Assert
         result.Should().Be(expected);
     }
+
+    /// <summary>
+    /// Verifies that <see cref="CryptoHelper.VerifyHmacSha256(string, string, string)"/> returns true for a signature produced by <see cref="CryptoHelper.ComputeHmacSha256(string, string)"/>.
+    /// </summary>
+    [Fact]
+    public void VerifyHmacSha256_ReturnsTrue_ForValidSignature()
+    {
+        // Arrange
+        var data = "payload";
+        var key = "secret";
+        var signature = CryptoHelper.ComputeHmacSha256(data, key);
+
+        // Act
+        var result = CryptoHelper.VerifyHmacSha256(data, signature, key);
+
+        // Assert
+        result.Should().BeTrue();
+    }
+
+    /// <summary>
+    /// Verifies that <see cref="CryptoHelper.VerifyHmacSha256(string, string, string)"/> returns false when a valid-looking signature has been altered by one bit.
+    /// </summary>
+    [Fact]
+    public void VerifyHmacSha256_ReturnsFalse_ForTamperedSignature()
+    {
+        // Arrange
+        var data = "payload";
+        var key = "secret";
+        var signatureBytes = System.Convert.FromBase64String(CryptoHelper.ComputeHmacSha256(data, key));
+        signatureBytes[0] ^= 0x01;
+        var tampered = System.Convert.ToBase64String(signatureBytes);
+
+        // Act
+        var result = CryptoHelper.VerifyHmacSha256(data, tampered, key);
+
+        // Assert
+        result.Should().BeFalse();
+    }
+
+    /// <summary>
+    /// Verifies that <see cref="CryptoHelper.VerifyHmacSha256(string, string, string)"/> returns false when any of data, signature or key is empty.
+    /// </summary>
+    /// <param name="data">The data to verify.</param>
+    /// <param name="signature">The Base64 signature to verify.</param>
+    /// <param name="key">The HMAC key.</param>
+    [Theory]
+    [InlineData("", "", "")]
+    [InlineData("", "", "secret")]
+    [InlineData("payload", "", "secret")]
+    [InlineData("payload", "", "")]
+    [InlineData("", "c2ln", "secret")]
+    [InlineData("payload", "c2ln", "")]
+    public void VerifyHmacSha256_ReturnsFalse_ForEmptyInput(string data, string signature, string key)
+    {
+        // Act
+        var result = CryptoHelper.VerifyHmacSha256(data, signature, key);
+
+        // Assert
+        result.Should().BeFalse();
+    }
+
+    /// <summary>
+    /// Verifies that <see cref="CryptoHelper.VerifyHmacSha256(string, string, string)"/> returns false, without throwing, when the signature is not valid Base64.
+    /// </summary>
+    [Fact]
+    public void VerifyHmacSha256_ReturnsFalse_WithoutThrowing_ForNonBase64Signature()
+    {
+        // Act
+        var result = CryptoHelper.VerifyHmacSha256("payload", "not*valid*base64!", "secret");
+
+        // Assert
+        result.Should().BeFalse();
+    }
 }

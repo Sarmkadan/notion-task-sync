@@ -161,11 +161,8 @@ public class WebhookHandler
             ArgumentNullException.ThrowIfNull(signature);
             ArgumentNullException.ThrowIfNull(secret);
 
-            // Compute expected signature
-            var expectedSignature = Utils.CryptoHelper.ComputeHmacSha256(payload, secret);
-
-            // Compare using constant-time comparison to prevent timing attacks
-            return expectedSignature == signature;
+            // Constant-time comparison of decoded HMAC bytes; rejects empty inputs and malformed Base64
+            return Utils.CryptoHelper.VerifyHmacSha256(payload, signature, secret);
         }
         catch (Exception ex)
         {
