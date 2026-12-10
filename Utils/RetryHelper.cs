@@ -7,6 +7,7 @@
 namespace NotionTaskSync.Utils;
 
 using System;
+using System.Collections.Concurrent;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 
@@ -18,10 +19,25 @@ using Microsoft.Extensions.Logging;
 public sealed class RetryHelper
 {
     private readonly ILogger<RetryHelper> _logger;
+    private readonly TimeProvider _timeProvider;
+    private readonly ConcurrentDictionary<string, CircuitBreakerState> _circuits = new(StringComparer.Ordinal);
 
     public RetryHelper(ILogger<RetryHelper> logger)
+        : this(logger, TimeProvider.System)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="RetryHelper"/> class with a custom clock.
+    /// The clock only drives circuit breaker reset timeouts; retry delays still use real time.
+    /// </summary>
+    /// <param name="logger">Logger for retry and circuit breaker diagnostics.</param>
+    /// <param name="timeProvider">Clock used to decide when an open circuit may move to half-open. Pass a fake clock in tests.</param>
+    /// <exception cref="ArgumentNullException">Thrown if <paramref name="logger"/> or <paramref name="timeProvider"/> is null.</exception>
+    public RetryHelper(ILogger<RetryHelper> logger, TimeProvider timeProvider)
     {
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        _timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
     }
 
     /// <summary>
@@ -165,43 +181,119 @@ public sealed class RetryHelper
     }
 
     /// <summary>
-    /// Implements a circuit breaker pattern - stops retrying after too many failures.
-    /// Returns default value instead of throwing after circuit opens.
+    /// Implements a circuit breaker pattern - stops calling the operation after too many consecutive failures.
+    /// While open, calls return <c>(default, false)</c> without invoking the operation. After
+    /// <paramref name="resetTimeoutMs"/> has elapsed, one trial call is allowed: success closes the circuit,
+    /// failure reopens it for another full timeout.
     /// </summary>
+    /// <typeparam name="T">The type of the value returned by <paramref name="operation"/>.</typeparam>
+    /// <param name="operation">The operation to run while the circuit is closed or when a half-open trial is allowed.</param>
+    /// <param name="maxFailures">Consecutive failures that open the circuit. Values below 1 behave as 1.</param>
+    /// <param name="resetTimeoutMs">Milliseconds the circuit stays open before a trial call is allowed.</param>
+    /// <param name="operationName">Optional key giving this operation its own circuit. Null uses a shared default circuit.</param>
+    /// <returns>
+    /// <c>(result, true)</c> when the operation succeeds; <c>(default, false)</c> when it fails or the circuit rejects the call.
+    /// </returns>
     public async Task<(T? result, bool success)> ExecuteWithCircuitBreakerAsync<T>(
         Func<Task<T>> operation,
         int maxFailures = 5,
-        int resetTimeoutMs = 30000)
+        int resetTimeoutMs = 30000,
+        string? operationName = null)
     {
-        var failureCount = 0;
-        var lastFailureTime = DateTime.MinValue;
+        var key = operationName ?? string.Empty;
+        var circuit = _circuits.GetOrAdd(key, _ => new CircuitBreakerState());
 
-        // Check if circuit should be reset
-        if ((DateTime.UtcNow - lastFailureTime).TotalMilliseconds > resetTimeoutMs)
-            failureCount = 0;
-
-        if (failureCount >= maxFailures)
-        {
-            _logger.LogWarning("Circuit breaker is open - too many failures");
+        if (!TryAcquire(circuit, key, resetTimeoutMs))
             return (default, false);
-        }
 
         try
         {
             var result = await operation();
-            failureCount = 0; // Reset on success
+            RecordSuccess(circuit);
             return (result, true);
         }
         catch (Exception ex)
         {
-            failureCount++;
-            lastFailureTime = DateTime.UtcNow;
-            _logger.LogError("Operation failed ({FailureCount}/{MaxFailures}): {Error}",
-                failureCount,
-                maxFailures,
-                ex.Message);
-
+            RecordFailure(circuit, key, maxFailures, ex);
             return (default, false);
         }
+    }
+
+    /// <summary>
+    /// Decides whether a call may proceed, moving an expired open circuit to half-open for a single trial.
+    /// </summary>
+    private bool TryAcquire(CircuitBreakerState circuit, string key, int resetTimeoutMs)
+    {
+        lock (circuit.SyncRoot)
+        {
+            var now = _timeProvider.GetUtcNow();
+
+            if (circuit.Status == CircuitStatus.Closed)
+                return true;
+
+            if (circuit.Status == CircuitStatus.Open &&
+                now - circuit.OpenedAt >= TimeSpan.FromMilliseconds(resetTimeoutMs))
+            {
+                circuit.Status = CircuitStatus.HalfOpen;
+                _logger.LogInformation("Circuit breaker for '{Key}' is half-open - allowing one trial call", key);
+                return true;
+            }
+
+            _logger.LogWarning("Circuit breaker is open for '{Key}' - call rejected without running operation", key);
+            return false;
+        }
+    }
+
+    private void RecordSuccess(CircuitBreakerState circuit)
+    {
+        lock (circuit.SyncRoot)
+        {
+            circuit.Status = CircuitStatus.Closed;
+            circuit.ConsecutiveFailures = 0;
+        }
+    }
+
+    private void RecordFailure(CircuitBreakerState circuit, string key, int maxFailures, Exception ex)
+    {
+        lock (circuit.SyncRoot)
+        {
+            if (circuit.Status == CircuitStatus.HalfOpen)
+            {
+                OpenCircuit(circuit);
+                _logger.LogWarning("Half-open trial for '{Key}' failed - circuit reopened", key);
+            }
+            else if (circuit.Status == CircuitStatus.Closed)
+            {
+                circuit.ConsecutiveFailures++;
+                _logger.LogError("Operation failed ({FailureCount}/{MaxFailures}): {Error}",
+                    circuit.ConsecutiveFailures,
+                    maxFailures,
+                    ex.Message);
+
+                if (circuit.ConsecutiveFailures >= maxFailures)
+                    OpenCircuit(circuit);
+            }
+        }
+    }
+
+    private void OpenCircuit(CircuitBreakerState circuit)
+    {
+        circuit.Status = CircuitStatus.Open;
+        circuit.OpenedAt = _timeProvider.GetUtcNow();
+    }
+
+    private enum CircuitStatus
+    {
+        Closed,
+        Open,
+        HalfOpen
+    }
+
+    private sealed class CircuitBreakerState
+    {
+        public object SyncRoot { get; } = new();
+        public CircuitStatus Status { get; set; } = CircuitStatus.Closed;
+        public int ConsecutiveFailures { get; set; }
+        public DateTimeOffset OpenedAt { get; set; }
     }
 }

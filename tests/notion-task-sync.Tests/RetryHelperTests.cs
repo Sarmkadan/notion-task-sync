@@ -697,4 +697,223 @@ public class RetryHelperTests
 
         attemptCount.Should().Be(2); // Should attempt twice (1 initial + 1 retry)
     }
+
+    /// <summary>
+    /// Tests that <see cref="RetryHelper.ExecuteWithCircuitBreakerAsync{T}"/> opens the circuit after
+    /// <c>maxFailures</c> consecutive failures and does not invoke the operation while the circuit is open.
+    /// </summary>
+    [Fact]
+    public async Task ExecuteWithCircuitBreakerAsync_WhenFailuresReachMaxFailures_OpensCircuitAndSkipsOperation()
+    {
+        // Arrange
+        var clock = new ManualTimeProvider();
+        var helper = new RetryHelper(_mockLogger.Object, clock);
+        var callCount = 0;
+
+        async Task<string> operation()
+        {
+            callCount++;
+            throw new InvalidOperationException("Operation failed");
+        }
+
+        // Act
+        for (var i = 0; i < 3; i++)
+        {
+            var (_, failed) = await helper.ExecuteWithCircuitBreakerAsync(operation, maxFailures: 3, resetTimeoutMs: 1000);
+            failed.Should().BeFalse();
+        }
+
+        var (rejectedResult, rejectedSuccess) = await helper.ExecuteWithCircuitBreakerAsync(operation, maxFailures: 3, resetTimeoutMs: 1000);
+
+        // Assert
+        rejectedSuccess.Should().BeFalse();
+        rejectedResult.Should().BeNull();
+        callCount.Should().Be(3);
+    }
+
+    /// <summary>
+    /// Tests that <see cref="RetryHelper.ExecuteWithCircuitBreakerAsync{T}"/> rejects calls until the reset timeout
+    /// has elapsed, then lets one half-open trial through and closes the circuit when that trial succeeds.
+    /// </summary>
+    [Fact]
+    public async Task ExecuteWithCircuitBreakerAsync_WhenHalfOpenTrialSucceeds_ClosesCircuit()
+    {
+        // Arrange
+        var clock = new ManualTimeProvider();
+        var helper = new RetryHelper(_mockLogger.Object, clock);
+        var shouldFail = true;
+        var callCount = 0;
+
+        async Task<string> operation()
+        {
+            callCount++;
+            if (shouldFail)
+                throw new InvalidOperationException("Operation failed");
+            return await Task.FromResult("recovered");
+        }
+
+        // Open the circuit with two consecutive failures
+        await helper.ExecuteWithCircuitBreakerAsync(operation, maxFailures: 2, resetTimeoutMs: 1000);
+        await helper.ExecuteWithCircuitBreakerAsync(operation, maxFailures: 2, resetTimeoutMs: 1000);
+        callCount.Should().Be(2);
+
+        // Act - still open just before the reset timeout
+        clock.Advance(TimeSpan.FromMilliseconds(999));
+        var (_, rejectedSuccess) = await helper.ExecuteWithCircuitBreakerAsync(operation, maxFailures: 2, resetTimeoutMs: 1000);
+
+        // Assert
+        rejectedSuccess.Should().BeFalse();
+        callCount.Should().Be(2);
+
+        // Act - half-open trial succeeds once the timeout has fully elapsed
+        shouldFail = false;
+        clock.Advance(TimeSpan.FromMilliseconds(1));
+        var (trialResult, trialSuccess) = await helper.ExecuteWithCircuitBreakerAsync(operation, maxFailures: 2, resetTimeoutMs: 1000);
+
+        // Assert
+        trialSuccess.Should().BeTrue();
+        trialResult.Should().Be("recovered");
+        callCount.Should().Be(3);
+
+        // Circuit is closed again, so the next call runs normally
+        var (nextResult, nextSuccess) = await helper.ExecuteWithCircuitBreakerAsync(operation, maxFailures: 2, resetTimeoutMs: 1000);
+        nextSuccess.Should().BeTrue();
+        nextResult.Should().Be("recovered");
+        callCount.Should().Be(4);
+    }
+
+    /// <summary>
+    /// Tests that <see cref="RetryHelper.ExecuteWithCircuitBreakerAsync{T}"/> reopens the circuit for a full
+    /// reset timeout when the half-open trial call fails, rejecting calls in the meantime.
+    /// </summary>
+    [Fact]
+    public async Task ExecuteWithCircuitBreakerAsync_WhenHalfOpenTrialFails_ReopensCircuit()
+    {
+        // Arrange
+        var clock = new ManualTimeProvider();
+        var helper = new RetryHelper(_mockLogger.Object, clock);
+        var callCount = 0;
+
+        async Task<string> operation()
+        {
+            callCount++;
+            throw new InvalidOperationException("Operation failed");
+        }
+
+        // Open the circuit with a single failure
+        await helper.ExecuteWithCircuitBreakerAsync(operation, maxFailures: 1, resetTimeoutMs: 1000);
+        callCount.Should().Be(1);
+
+        // Act - half-open trial is allowed and fails
+        clock.Advance(TimeSpan.FromMilliseconds(1000));
+        var (_, trialSuccess) = await helper.ExecuteWithCircuitBreakerAsync(operation, maxFailures: 1, resetTimeoutMs: 1000);
+
+        // Assert
+        trialSuccess.Should().BeFalse();
+        callCount.Should().Be(2);
+
+        // Act - immediately after reopening, calls are rejected without running the operation
+        var (_, rejectedSuccess) = await helper.ExecuteWithCircuitBreakerAsync(operation, maxFailures: 1, resetTimeoutMs: 1000);
+
+        // Assert
+        rejectedSuccess.Should().BeFalse();
+        callCount.Should().Be(2);
+
+        // Act - the reset timeout is measured from the reopening, so 999ms is not enough
+        clock.Advance(TimeSpan.FromMilliseconds(999));
+        await helper.ExecuteWithCircuitBreakerAsync(operation, maxFailures: 1, resetTimeoutMs: 1000);
+
+        // Assert
+        callCount.Should().Be(2);
+
+        // Act - after a full timeout another trial is allowed
+        clock.Advance(TimeSpan.FromMilliseconds(1));
+        await helper.ExecuteWithCircuitBreakerAsync(operation, maxFailures: 1, resetTimeoutMs: 1000);
+
+        // Assert
+        callCount.Should().Be(3);
+    }
+
+    /// <summary>
+    /// Tests that <see cref="RetryHelper.ExecuteWithCircuitBreakerAsync{T}"/> counts only consecutive failures,
+    /// so a success between failures keeps the circuit closed.
+    /// </summary>
+    [Fact]
+    public async Task ExecuteWithCircuitBreakerAsync_WhenSuccessInterleavesFailures_KeepsCircuitClosed()
+    {
+        // Arrange
+        var helper = new RetryHelper(_mockLogger.Object, new ManualTimeProvider());
+        var shouldFail = true;
+        var callCount = 0;
+
+        async Task<string> operation()
+        {
+            callCount++;
+            if (shouldFail)
+                throw new InvalidOperationException("Operation failed");
+            return await Task.FromResult("ok");
+        }
+
+        // Act - fail, succeed, fail: never two consecutive failures
+        await helper.ExecuteWithCircuitBreakerAsync(operation, maxFailures: 2, resetTimeoutMs: 1000);
+        shouldFail = false;
+        await helper.ExecuteWithCircuitBreakerAsync(operation, maxFailures: 2, resetTimeoutMs: 1000);
+        shouldFail = true;
+        await helper.ExecuteWithCircuitBreakerAsync(operation, maxFailures: 2, resetTimeoutMs: 1000);
+
+        // Assert - the circuit is still closed, so the next call runs
+        callCount.Should().Be(3);
+        await helper.ExecuteWithCircuitBreakerAsync(operation, maxFailures: 2, resetTimeoutMs: 1000);
+        callCount.Should().Be(4);
+    }
+
+    /// <summary>
+    /// Tests that <see cref="RetryHelper.ExecuteWithCircuitBreakerAsync{T}"/> keeps a separate circuit per
+    /// <c>operationName</c>, so failures in one operation do not reject calls to another.
+    /// </summary>
+    [Fact]
+    public async Task ExecuteWithCircuitBreakerAsync_WithDifferentOperationNames_TracksCircuitsSeparately()
+    {
+        // Arrange
+        var helper = new RetryHelper(_mockLogger.Object, new ManualTimeProvider());
+        var failingCalls = 0;
+        var succeedingCalls = 0;
+
+        async Task<string> failing()
+        {
+            failingCalls++;
+            throw new InvalidOperationException("Operation failed");
+        }
+
+        async Task<string> succeeding()
+        {
+            succeedingCalls++;
+            return await Task.FromResult("ok");
+        }
+
+        // Act - open the circuit for "notion-query" and confirm it rejects further calls
+        await helper.ExecuteWithCircuitBreakerAsync(failing, maxFailures: 1, resetTimeoutMs: 1000, operationName: "notion-query");
+        await helper.ExecuteWithCircuitBreakerAsync(failing, maxFailures: 1, resetTimeoutMs: 1000, operationName: "notion-query");
+        failingCalls.Should().Be(1);
+
+        var (result, success) = await helper.ExecuteWithCircuitBreakerAsync(
+            succeeding, maxFailures: 1, resetTimeoutMs: 1000, operationName: "notion-update");
+
+        // Assert
+        success.Should().BeTrue();
+        result.Should().Be("ok");
+        succeedingCalls.Should().Be(1);
+    }
+
+    /// <summary>
+    /// Manually advanced clock used to control circuit breaker reset timeouts in tests.
+    /// </summary>
+    private sealed class ManualTimeProvider : TimeProvider
+    {
+        private DateTimeOffset _now = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+
+        public override DateTimeOffset GetUtcNow() => _now;
+
+        public void Advance(TimeSpan by) => _now = _now.Add(by);
+    }
 }
