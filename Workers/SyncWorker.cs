@@ -24,11 +24,11 @@ public class SyncWorker : IDisposable
     private readonly EventBus _eventBus;
     private readonly ILogger<SyncWorker> _logger;
     private readonly SyncConfig _config;
-    private readonly int _syncIntervalSeconds;
+    private readonly TimeSpan _syncInterval;
 
     private CancellationTokenSource? _cancellationTokenSource;
     private global::System.Threading.Tasks.Task? _workerTask;
-    private bool _isRunning;
+    private volatile bool _isRunning;
 
     public SyncWorker(
         SyncService syncService,
@@ -36,6 +36,19 @@ public class SyncWorker : IDisposable
         ILogger<SyncWorker> logger,
         SyncConfig config,
         int syncIntervalSeconds = 300)
+        : this(syncService, eventBus, logger, config, TimeSpan.FromSeconds(Math.Max(syncIntervalSeconds, 60))) // Minimum 60 seconds
+    {
+    }
+
+    /// <summary>
+    /// Initializes a worker with an exact interval, bypassing the 60-second minimum of the public constructor.
+    /// </summary>
+    internal SyncWorker(
+        SyncService syncService,
+        EventBus eventBus,
+        ILogger<SyncWorker> logger,
+        SyncConfig config,
+        TimeSpan syncInterval)
     {
         ArgumentNullException.ThrowIfNull(syncService);
         ArgumentNullException.ThrowIfNull(eventBus);
@@ -46,7 +59,7 @@ public class SyncWorker : IDisposable
         _eventBus = eventBus;
         _logger = logger;
         _config = config;
-        _syncIntervalSeconds = Math.Max(syncIntervalSeconds, 60); // Minimum 60 seconds
+        _syncInterval = syncInterval;
     }
 
     /// <summary>
@@ -66,7 +79,7 @@ public class SyncWorker : IDisposable
 
         _workerTask = global::System.Threading.Tasks.Task.Run(async () => await RunWorkerAsync(_cancellationTokenSource.Token));
 
-        _logger.LogInformation("Sync worker started (interval: {Interval}s)", _syncIntervalSeconds);
+        _logger.LogInformation("Sync worker started (interval: {Interval}s)", _syncInterval.TotalSeconds);
     }
 
     /// <summary>
@@ -128,7 +141,7 @@ public class SyncWorker : IDisposable
 
                 // Execute sync
                 var stopwatch = System.Diagnostics.Stopwatch.StartNew();
-                var result = await _syncService.ExecuteSyncAsync(_config);
+                var result = await _syncService.ExecuteSyncAsync(_config, cancellationToken);
                 stopwatch.Stop();
 
                 // Publish completion event
@@ -148,40 +161,39 @@ public class SyncWorker : IDisposable
                 if (result.Status == Domain.Enums.SyncStatus.Completed)
                 {
                     failureCount = 0;
-                    _logger.LogInformation("Sync completed successfully. Next sync in {Interval}s", _syncIntervalSeconds);
+                    _logger.LogInformation("Sync completed successfully. Next sync in {Interval}s", _syncInterval.TotalSeconds);
                 }
                 else
                 {
                     failureCount++;
                     _logger.LogWarning("Sync completed with errors: {Error}", result.ErrorMessage);
                 }
-
-                // Check if too many consecutive failures
-                if (failureCount >= maxConsecutiveFailures)
-                {
-                    _logger.LogError("Too many consecutive sync failures. Stopping worker.");
-                    await StopAsync();
-                    return;
-                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // Stop requested or disposed mid-sync; not a failure
+                break;
             }
             catch (Exception ex)
             {
                 failureCount++;
                 _logger.LogError(ex, "Unexpected error in sync worker ({FailureCount}/{MaxFailures})",
                     failureCount, maxConsecutiveFailures);
+            }
 
-                if (failureCount >= maxConsecutiveFailures)
-                {
-                    _logger.LogError("Too many consecutive failures. Stopping worker.");
-                    await StopAsync();
-                    return;
-                }
+            // Too many consecutive failures: mark stopped and leave the loop. Calling StopAsync
+            // here would await this same task from inside it and never complete.
+            if (failureCount >= maxConsecutiveFailures)
+            {
+                _logger.LogError("Too many consecutive sync failures. Stopping worker.");
+                _isRunning = false;
+                break;
             }
 
             // Wait for next sync interval
             try
             {
-                await global::System.Threading.Tasks.Task.Delay(TimeSpan.FromSeconds(_syncIntervalSeconds), cancellationToken);
+                await global::System.Threading.Tasks.Task.Delay(_syncInterval, cancellationToken);
             }
             catch (OperationCanceledException)
             {
@@ -199,10 +211,19 @@ public class SyncWorker : IDisposable
     public bool IsRunning => _isRunning;
 
     /// <summary>
-    /// Cleans up resources when worker is disposed.
+    /// Signals the worker to stop without waiting for it. Does not dispose the token source:
+    /// the worker task may still be using its token, and disposing it could throw
+    /// <see cref="ObjectDisposedException"/> inside the worker loop.
     /// </summary>
     public void Dispose()
     {
-        _cancellationTokenSource?.Dispose();
+        _isRunning = false;
+        _cancellationTokenSource?.Cancel();
     }
+
+    /// <summary>
+    /// Gets the task that runs the worker loop, or <see langword="null"/> before <see cref="Start"/> is called.
+    /// Used by tests to observe that the loop has exited.
+    /// </summary>
+    internal global::System.Threading.Tasks.Task? WorkerTask => _workerTask;
 }

@@ -14,6 +14,7 @@ using Microsoft.Extensions.Logging;
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 
 /// <summary>
 /// Orchestrates bidirectional sync between Notion and local file system.
@@ -87,8 +88,15 @@ public sealed class SyncService
     /// Detects changes, resolves conflicts, and propagates updates.
     /// </summary>
     /// <param name="config">The synchronization configuration to apply.</param>
+    /// <param name="cancellationToken">
+    /// Observed between sync phases, before fetching and before changes are applied to Notion
+    /// and the local store. Cancellation does not interrupt an individual Notion API request.
+    /// </param>
     /// <returns>A <see cref="SyncResult"/> containing the outcome of the sync operation.</returns>
-    public async Task<SyncResult> ExecuteSyncAsync(SyncConfig config)
+    /// <exception cref="OperationCanceledException">
+    /// <paramref name="cancellationToken"/> was cancelled before the sync completed. No failed result is returned.
+    /// </exception>
+    public async Task<SyncResult> ExecuteSyncAsync(SyncConfig config, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(config);
 
@@ -99,6 +107,8 @@ public sealed class SyncService
 
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
+
             // Fetch current state from both sources.
             // When a previous sync timestamp is available use incremental mode:
             // FetchPagesSinceAsync applies a last_edited_time filter so only recently
@@ -148,6 +158,8 @@ public sealed class SyncService
                 result.ConflictsPendingReview = resolutions.Count(r => r.Status == ResolutionStatus.PendingReview);
             }
 
+            cancellationToken.ThrowIfCancellationRequested();
+
             // Apply changes based on sync direction
             var (created, updated, deleted) = await ApplyChangesAsync(localTasks, notionPages, config);
             result.Created = created;
@@ -171,6 +183,10 @@ public sealed class SyncService
             result.CompletedAt = DateTime.UtcNow;
 
             _logger?.LogInformation(result.Summary);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
