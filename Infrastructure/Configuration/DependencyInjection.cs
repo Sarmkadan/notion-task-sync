@@ -12,6 +12,7 @@ using NotionTaskSync.Services;
 using NotionTaskSync.Data.Mappers;
 using NotionTaskSync.Data.Repositories;
 using NotionTaskSync.Commands;
+using NotionTaskSync.Formatters;
 using System;
 
 /// <summary>
@@ -95,6 +96,10 @@ public static class DependencyInjection
         services.AddSingleton<CalendarCommand>();
         services.AddSingleton<BulkCommand>();
         services.AddSingleton<ConflictCommand>();
+
+        // Register sync report formatters keyed by output format ("csv" or "json")
+        services.AddKeyedSingleton<ISyncReportFormatter, CsvFormatter>("csv");
+        services.AddKeyedSingleton<ISyncReportFormatter, JsonFormatter>("json");
 
         return services;
     }

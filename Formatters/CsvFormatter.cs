@@ -8,6 +8,7 @@ namespace NotionTaskSync.Formatters;
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Text;
 using NotionTaskSync.Domain.Models;
@@ -17,8 +18,9 @@ using Microsoft.Extensions.Logging;
 /// Formats tasks as CSV (Comma-Separated Values) for spreadsheet import/export.
 /// Handles proper escaping of values containing commas, quotes, and line breaks.
 /// Provides easy integration with Excel and other spreadsheet applications.
+/// Also implements <see cref="ISyncReportFormatter"/> for formatting sync operation reports.
 /// </summary>
-public class CsvFormatter : IFormatter
+public class CsvFormatter : IFormatter, ISyncReportFormatter
 {
     private readonly ILogger<CsvFormatter> _logger;
 
@@ -83,6 +85,35 @@ public class CsvFormatter : IFormatter
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to format task {TaskId} as CSV", task.Id);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Formats a sync report as CSV with header row.
+    /// </summary>
+    /// <param name="report">Sync report to format. Must not be null.</param>
+    /// <returns>CSV formatted string with header row and report data.</returns>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="report"/> is null.</exception>
+    public string Format(SyncReport report)
+    {
+        ArgumentNullException.ThrowIfNull(report);
+
+        try
+        {
+            var csv = new StringBuilder();
+
+            // Write header
+            csv.AppendLine(SyncReportCsvHeader());
+
+            // Write data row
+            csv.AppendLine(FormatSyncReportRow(report));
+
+            return csv.ToString();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to format sync report as CSV");
             throw;
         }
     }
@@ -198,6 +229,35 @@ public class CsvFormatter : IFormatter
     }
 
     /// <summary>
+    /// Returns the CSV header row defining all sync report fields.
+    /// </summary>
+    private static string SyncReportCsvHeader()
+    {
+        return "Status,LocalTaskCount,NotionPageCount,LocalChangesDetected,NotionChangesDetected,ConflictsDetected,ConflictsResolved,Created,Updated,Deleted,Unchanged,ErrorMessage,ErrorDetails,Duration";
+    }
+
+    /// <summary>
+    /// Formats a sync report as a CSV row with proper escaping.
+    /// </summary>
+    private static string FormatSyncReportRow(SyncReport report)
+    {
+        return CsvEscape(report.Status.ToString()) + "," +
+               report.LocalTaskCount + "," +
+               report.NotionPageCount + "," +
+               report.LocalChangesDetected + "," +
+               report.NotionChangesDetected + "," +
+               report.ConflictsDetected + "," +
+               report.ConflictsResolved + "," +
+               report.Created + "," +
+               report.Updated + "," +
+               report.Deleted + "," +
+               report.Unchanged + "," +
+               CsvEscape(report.ErrorMessage) + "," +
+               CsvEscape(report.ErrorDetails) + "," +
+               CsvEscape(report.Duration?.ToString("c", CultureInfo.InvariantCulture));
+    }
+
+    /// <summary>
     /// Escapes a value for CSV by wrapping in quotes if it contains special characters.
     /// </summary>
     private static string CsvEscape(string? value)
@@ -205,8 +265,8 @@ public class CsvFormatter : IFormatter
         if (string.IsNullOrEmpty(value))
             return "";
 
-        // If value contains comma, quote, or newline, wrap in quotes and escape internal quotes
-        if (value.Contains(",") || value.Contains("\"") || value.Contains("\n"))
+        // If value contains comma, quote, or line break, wrap in quotes and escape internal quotes
+        if (value.Contains(",") || value.Contains("\"") || value.Contains("\n") || value.Contains("\r"))
         {
             return $"\"{value.Replace("\"", "\"\"")}\"";
         }

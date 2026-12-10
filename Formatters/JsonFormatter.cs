@@ -18,8 +18,9 @@ using Microsoft.Extensions.Logging;
 /// Handles serialization with consistent formatting and null handling strategies.
 /// Critical for inter-system communication and data export/import operations.
 /// Uses source-generated JsonSerializerContext for improved performance in hot loops.
+/// Also implements <see cref="ISyncReportFormatter"/> for formatting sync operation reports.
 /// </summary>
-public class JsonFormatter : IFormatter
+public class JsonFormatter : IFormatter, ISyncReportFormatter
 {
     private readonly AppJsonSerializerContext _jsonContext;
     private readonly ILogger<JsonFormatter> _logger;
@@ -73,6 +74,27 @@ public class JsonFormatter : IFormatter
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to serialize {TaskCount} tasks", tasks.Count);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Serializes a sync report to JSON string.
+    /// </summary>
+    /// <param name="report">Sync report to serialize. Must not be null.</param>
+    /// <returns>JSON string representation of the sync report.</returns>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="report"/> is null.</exception>
+    public string Format(SyncReport report)
+    {
+        ArgumentNullException.ThrowIfNull(report);
+
+        try
+        {
+            return _jsonContext.Serialize(report);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to serialize sync report");
             throw;
         }
     }

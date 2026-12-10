@@ -30,6 +30,7 @@ using System.Text.Json.Serialization;
 /// </remarks>
 [JsonSerializable(typeof(Task))]
 [JsonSerializable(typeof(SyncConfig))]
+[JsonSerializable(typeof(global::NotionTaskSync.Formatters.SyncReport))]
 [JsonSerializable(typeof(NotionPage))]
 [JsonSerializable(typeof(ConflictResolution))]
 [JsonSerializable(typeof(ChangeLog))]
