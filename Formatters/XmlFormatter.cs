@@ -8,6 +8,7 @@ namespace NotionTaskSync.Formatters;
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Xml.Linq;
 using NotionTaskSync.Domain.Models;
 using Microsoft.Extensions.Logging;
@@ -152,9 +153,9 @@ public class XmlFormatter
             Title = element.Element("Title")?.Value ?? "Untitled",
             Description = element.Element("Description")?.Value,
             Status = Enum.Parse<TaskStatus>(element.Element("Status")?.Value ?? "Todo"),
-            Priority = int.Parse(element.Element("Priority")?.Value ?? "0"),
-            CreatedAt = DateTime.Parse(element.Element("CreatedAt")?.Value ?? DateTime.UtcNow.ToString("O")),
-            UpdatedAt = DateTime.Parse(element.Element("UpdatedAt")?.Value ?? DateTime.UtcNow.ToString("O")),
+            Priority = int.Parse(element.Element("Priority")?.Value ?? "0", CultureInfo.InvariantCulture),
+            CreatedAt = DateTime.Parse(element.Element("CreatedAt")?.Value ?? DateTime.UtcNow.ToString("O"), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
+            UpdatedAt = DateTime.Parse(element.Element("UpdatedAt")?.Value ?? DateTime.UtcNow.ToString("O"), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
             AssignedTo = element.Element("AssignedTo")?.Value,
             Tags = element.Element("Tags")?.Value,
             NotionPageId = element.Element("NotionPageId")?.Value,
@@ -163,11 +164,11 @@ public class XmlFormatter
 
         // Parse optional date fields
         var dueDateStr = element.Element("DueDate")?.Value;
-        if (!string.IsNullOrEmpty(dueDateStr) && DateTime.TryParse(dueDateStr, out var dueDate))
+        if (!string.IsNullOrEmpty(dueDateStr) && DateTime.TryParse(dueDateStr, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var dueDate))
             task.DueDate = dueDate;
 
         var completedAtStr = element.Element("CompletedAt")?.Value;
-        if (!string.IsNullOrEmpty(completedAtStr) && DateTime.TryParse(completedAtStr, out var completedAt))
+        if (!string.IsNullOrEmpty(completedAtStr) && DateTime.TryParse(completedAtStr, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var completedAt))
             task.CompletedAt = completedAt;
 
         return task;
