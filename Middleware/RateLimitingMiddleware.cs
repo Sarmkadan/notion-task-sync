@@ -8,6 +8,7 @@ namespace NotionTaskSync.Middleware;
 
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using NotionTaskSync.Events;
@@ -19,17 +20,31 @@ using NotionTaskSync.Events;
 /// </summary>
 public class RateLimitingMiddleware
 {
+    private static readonly TimeSpan Window = TimeSpan.FromSeconds(60);
+
     private readonly int _requestsPerMinute;
     private readonly EventBus _eventBus;
     private readonly ILogger<RateLimitingMiddleware> _logger;
+    private readonly TimeProvider _timeProvider;
 
-    private DateTime _windowStart = DateTime.UtcNow;
+    // Guards _windowStart and _requestCount; never held across an await.
+    private readonly object _gate = new();
+
+    private DateTime _windowStart;
     private int _requestCount;
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="RateLimitingMiddleware"/> class.
+    /// </summary>
+    /// <param name="requestsPerMinute">Maximum requests admitted per one-minute window. Must be positive.</param>
+    /// <param name="eventBus">Bus used to publish <see cref="RateLimitWarningEvent"/>.</param>
+    /// <param name="logger">Logger for pacing and window diagnostics.</param>
+    /// <param name="timeProvider">Clock used for window and pacing math; <see langword="null"/> uses <see cref="TimeProvider.System"/>.</param>
     public RateLimitingMiddleware(
         int requestsPerMinute,
         EventBus eventBus,
-        ILogger<RateLimitingMiddleware> logger)
+        ILogger<RateLimitingMiddleware> logger,
+        TimeProvider? timeProvider = null)
     {
         if (requestsPerMinute <= 0)
             throw new ArgumentException("Requests per minute must be positive", nameof(requestsPerMinute));
@@ -37,46 +52,55 @@ public class RateLimitingMiddleware
         _requestsPerMinute = requestsPerMinute;
         _eventBus = eventBus ?? throw new ArgumentNullException(nameof(eventBus));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        _timeProvider = timeProvider ?? TimeProvider.System;
+        _windowStart = _timeProvider.GetUtcNow().UtcDateTime;
     }
 
     /// <summary>
     /// Executes an operation while respecting rate limits.
     /// Delays execution if rate limit is approaching.
     /// </summary>
+    /// <typeparam name="T">The type of result returned by the operation.</typeparam>
+    /// <param name="operation">The operation to execute once a slot is admitted.</param>
+    /// <param name="apiService">Name of the API service, used in <see cref="RateLimitWarningEvent"/>.</param>
+    /// <param name="cancellationToken">Cancels a pending rate-limit wait. Cancellation during the wait prevents <paramref name="operation"/> from running.</param>
+    /// <returns>The result of <paramref name="operation"/>.</returns>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> is canceled before or during the wait.</exception>
     public async Task<T> ExecuteWithRateLimitAsync<T>(
         Func<Task<T>> operation,
-        string apiService = "Unknown")
+        string apiService = "Unknown",
+        CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(operation);
         ArgumentNullException.ThrowIfNull(apiService);
+        cancellationToken.ThrowIfCancellationRequested();
 
-        // Check if we need to wait
-        var delayMs = GetRequiredDelay();
-        if (delayMs > 0)
+        // Wait outside the lock until a slot is reserved; the reservation itself is atomic.
+        int requestNumber;
+        while (!TryReserveSlot(out var delay, out requestNumber))
         {
-            _logger.LogInformation("Rate limit approach detected. Delaying request by {DelayMs}ms", delayMs);
-            await Task.Delay(delayMs);
+            _logger.LogInformation("Rate limit approach detected. Delaying request by {DelayMs}ms", delay.TotalMilliseconds);
+            await Task.Delay(delay, _timeProvider, cancellationToken);
         }
 
-        // Reset window if enough time has passed
-        if ((DateTime.UtcNow - _windowStart).TotalSeconds >= 60)
-        {
-            _windowStart = DateTime.UtcNow;
-            _requestCount = 0;
-        }
-
-        // Execute operation and track the request
-        _requestCount++;
         _logger.LogDebug("Request {RequestNumber}/{RequestLimit} in current window",
-            _requestCount, _requestsPerMinute);
+            requestNumber, _requestsPerMinute);
 
         var result = await operation();
 
-        // Check if we're approaching the limit
-        if (_requestCount >= (_requestsPerMinute * 0.8))
+        int requestsInWindow;
+        DateTime windowStart;
+        lock (_gate)
         {
-            var remaining = _requestsPerMinute - _requestCount;
-            var resetTime = _windowStart.AddSeconds(60);
+            requestsInWindow = _requestCount;
+            windowStart = _windowStart;
+        }
+
+        // Check if we're approaching the limit
+        if (requestsInWindow >= (_requestsPerMinute * 0.8))
+        {
+            var remaining = _requestsPerMinute - requestsInWindow;
+            var resetTime = windowStart.AddSeconds(60);
 
             await _eventBus.PublishAsync(new RateLimitWarningEvent
             {
@@ -91,27 +115,19 @@ public class RateLimitingMiddleware
     }
 
     /// <summary>
-    /// Synchronous version of ExecuteWithRateLimitAsync.
+    /// Synchronous version of ExecuteWithRateLimitAsync. Blocks the calling thread while waiting.
     /// </summary>
     public T ExecuteWithRateLimit<T>(Func<T> operation, string apiService = "Unknown")
     {
         ArgumentNullException.ThrowIfNull(operation);
         ArgumentNullException.ThrowIfNull(apiService);
 
-        var delayMs = GetRequiredDelay();
-        if (delayMs > 0)
+        while (!TryReserveSlot(out var delay, out _))
         {
-            _logger.LogInformation("Rate limit approach. Delaying by {DelayMs}ms", delayMs);
-            System.Threading.Thread.Sleep(delayMs);
+            _logger.LogInformation("Rate limit approach. Delaying by {DelayMs}ms", delay.TotalMilliseconds);
+            System.Threading.Thread.Sleep(delay);
         }
 
-        if ((DateTime.UtcNow - _windowStart).TotalSeconds >= 60)
-        {
-            _windowStart = DateTime.UtcNow;
-            _requestCount = 0;
-        }
-
-        _requestCount++;
         return operation();
     }
 
@@ -143,35 +159,55 @@ public class RateLimitingMiddleware
     }
 
     /// <summary>
-    /// Gets the delay in milliseconds needed before the next request.
-    /// Returns 0 if no delay is needed.
+    /// Atomically admits one request if the current window has capacity and pacing allows it.
+    /// Rolls the window over when a minute has elapsed.
     /// </summary>
-    private int GetRequiredDelay()
+    /// <param name="delay">When this returns <see langword="false"/>, the time to wait before retrying; otherwise zero.</param>
+    /// <param name="requestNumber">When this returns <see langword="true"/>, the 1-based index of the admitted request in the window; otherwise zero.</param>
+    /// <returns><see langword="true"/> if the slot was reserved and counted; otherwise <see langword="false"/>.</returns>
+    private bool TryReserveSlot(out TimeSpan delay, out int requestNumber)
     {
-        var elapsed = (DateTime.UtcNow - _windowStart).TotalSeconds;
-
-        // Reset window if a minute has passed
-        if (elapsed >= 60)
-            return 0;
-
-        // If we've used up the limit, calculate how long to wait
-        if (_requestCount >= _requestsPerMinute)
+        lock (_gate)
         {
-            var secondsToWait = 60 - elapsed;
-            return (int)(secondsToWait * 1000) + 100; // Add small buffer
+            var now = _timeProvider.GetUtcNow().UtcDateTime;
+            var elapsed = now - _windowStart;
+
+            if (elapsed >= Window)
+            {
+                _windowStart = now;
+                _requestCount = 0;
+                elapsed = TimeSpan.Zero;
+            }
+
+            requestNumber = 0;
+
+            // Hard limit: nothing more is admitted until the window resets.
+            if (_requestCount >= _requestsPerMinute)
+            {
+                delay = Window - elapsed;
+                return false;
+            }
+
+            // Linear pacing: with n requests already admitted, the next one is allowed once
+            // elapsed > (n - 1) * window / limit, i.e. once the linear allowance
+            // ceil(rate * elapsed) + 1 exceeds n. The first request of a window never waits.
+            if (_requestCount >= 1)
+            {
+                var paceAt = TimeSpan.FromTicks(Window.Ticks * (_requestCount - 1) / _requestsPerMinute);
+                if (elapsed <= paceAt)
+                {
+                    delay = paceAt - elapsed;
+                    if (delay <= TimeSpan.Zero)
+                        delay = TimeSpan.FromMilliseconds(1);
+                    return false;
+                }
+            }
+
+            _requestCount++;
+            requestNumber = _requestCount;
+            delay = TimeSpan.Zero;
+            return true;
         }
-
-        // Calculate requests per second and see if we're approaching the limit
-        var requestsPerSecond = (double)_requestsPerMinute / 60;
-        var maxRequestsInElapsed = requestsPerSecond * elapsed;
-
-        if (_requestCount >= maxRequestsInElapsed * 0.9)
-        {
-            // We're ahead of schedule, wait a bit
-            return 500;
-        }
-
-        return 0;
     }
 
     /// <summary>
@@ -179,26 +215,30 @@ public class RateLimitingMiddleware
     /// </summary>
     public RateLimitStatus GetStatus()
     {
-        var elapsed = (DateTime.UtcNow - _windowStart).TotalSeconds;
-
-        if (elapsed >= 60)
+        lock (_gate)
         {
+            var now = _timeProvider.GetUtcNow().UtcDateTime;
+            var elapsed = now - _windowStart;
+
+            if (elapsed >= Window)
+            {
+                return new RateLimitStatus
+                {
+                    RequestsUsed = 0,
+                    RequestsRemaining = _requestsPerMinute,
+                    LimitPerMinute = _requestsPerMinute,
+                    WindowResetAt = now.AddSeconds(60)
+                };
+            }
+
             return new RateLimitStatus
             {
-                RequestsUsed = 0,
-                RequestsRemaining = _requestsPerMinute,
+                RequestsUsed = _requestCount,
+                RequestsRemaining = Math.Max(0, _requestsPerMinute - _requestCount),
                 LimitPerMinute = _requestsPerMinute,
-                WindowResetAt = DateTime.UtcNow.AddSeconds(60)
+                WindowResetAt = _windowStart.AddSeconds(60)
             };
         }
-
-        return new RateLimitStatus
-        {
-            RequestsUsed = _requestCount,
-            RequestsRemaining = Math.Max(0, _requestsPerMinute - _requestCount),
-            LimitPerMinute = _requestsPerMinute,
-            WindowResetAt = _windowStart.AddSeconds(60)
-        };
     }
 
     /// <summary>
@@ -206,8 +246,12 @@ public class RateLimitingMiddleware
     /// </summary>
     public void Reset()
     {
-        _windowStart = DateTime.UtcNow;
-        _requestCount = 0;
+        lock (_gate)
+        {
+            _windowStart = _timeProvider.GetUtcNow().UtcDateTime;
+            _requestCount = 0;
+        }
+
         _logger.LogInformation("Rate limit counters reset");
     }
 }
