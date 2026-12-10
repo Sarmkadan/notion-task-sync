@@ -7,6 +7,7 @@
 namespace NotionTaskSync.Caching;
 
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using Microsoft.Extensions.Logging;
@@ -21,6 +22,7 @@ public class CacheProvider
     private static readonly TimeSpan DefaultExpiration = TimeSpan.FromHours(1);
 
     private readonly Dictionary<string, CacheEntry> _cache = new();
+    private readonly ConcurrentDictionary<string, Lazy<System.Threading.Tasks.Task<object?>>> _inFlight = new();
     private readonly ILogger<CacheProvider> _logger;
 
     public CacheProvider(ILogger<CacheProvider> logger)
@@ -31,27 +33,43 @@ public class CacheProvider
 
     /// <summary>
     /// Gets a value from cache if it exists and hasn't expired.
-    /// Returns null if key not found or entry has expired.
+    /// Returns default(T) (null for reference types, 0/false for value types) if the key is
+    /// missing or expired; a cached null or default value is returned as-is.
     /// </summary>
     public T? Get<T>(string key)
     {
         ArgumentNullException.ThrowIfNull(key);
 
+        return TryGet<T>(key, out var value) ? value : default;
+    }
+
+    /// <summary>
+    /// Reports whether <paramref name="key"/> is present and unexpired, and returns its value.
+    /// Distinguishes a cached null or default value (hit) from a missing or expired key (miss).
+    /// Expired entries are removed as a side effect.
+    /// </summary>
+    private bool TryGet<T>(string key, out T? value)
+    {
         lock (_cache)
         {
             if (!_cache.TryGetValue(key, out var entry))
-                return default;
+            {
+                value = default;
+                return false;
+            }
 
             // Check if entry has expired
             if (entry.ExpiresAt < DateTime.UtcNow)
             {
                 _cache.Remove(key);
                 _logger.LogDebug("Cache entry expired: {Key}", key);
-                return default;
+                value = default;
+                return false;
             }
 
             _logger.LogDebug("Cache hit: {Key}", key);
-            return (T?)entry.Value;
+            value = (T?)entry.Value;
+            return true;
         }
     }
 
@@ -87,9 +105,8 @@ public class CacheProvider
         ArgumentNullException.ThrowIfNull(key);
         ArgumentNullException.ThrowIfNull(factory);
 
-        var cached = Get<T>(key);
-        if (cached is not null)
-            return cached;
+        if (TryGet<T>(key, out var cached))
+            return cached!;
 
         _logger.LogDebug("Cache miss: {Key}, computing value", key);
         var value = factory();
@@ -100,6 +117,9 @@ public class CacheProvider
 
     /// <summary>
     /// Async version of GetOrSet for operations that are awaitable.
+    /// Concurrent callers that miss on the same key share a single factory invocation.
+    /// If the factory throws, every waiter for that invocation observes the exception and
+    /// nothing is cached.
     /// </summary>
     public async System.Threading.Tasks.Task<T> GetOrSetAsync<T>(
         string key,
@@ -109,15 +129,36 @@ public class CacheProvider
         ArgumentNullException.ThrowIfNull(key);
         ArgumentNullException.ThrowIfNull(factory);
 
-        var cached = Get<T>(key);
-        if (cached is not null)
-            return cached;
+        if (TryGet<T>(key, out var cached))
+            return cached!;
 
         _logger.LogDebug("Cache miss: {Key}, computing value asynchronously", key);
-        var value = await factory();
-        Set(key, value, expiration);
+        var inFlight = _inFlight.GetOrAdd(
+            key,
+            _ => new Lazy<System.Threading.Tasks.Task<object?>>(() => ComputeAsync(key, factory, expiration)));
 
-        return value;
+        var value = await inFlight.Value;
+        return (T)value!;
+    }
+
+    /// <summary>
+    /// Runs the factory, caches its result, and removes the in-flight entry for <paramref name="key"/>.
+    /// </summary>
+    private async System.Threading.Tasks.Task<object?> ComputeAsync<T>(
+        string key,
+        Func<System.Threading.Tasks.Task<T>> factory,
+        TimeSpan? expiration)
+    {
+        try
+        {
+            var value = await factory();
+            Set(key, value, expiration);
+            return value;
+        }
+        finally
+        {
+            _inFlight.TryRemove(key, out _);
+        }
     }
 
     /// <summary>
