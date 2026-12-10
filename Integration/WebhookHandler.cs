@@ -26,7 +26,6 @@ public class WebhookHandler
 
     // Payload keys
     private const string PageIdKey = "page_id";
-    private const string DatabaseIdKey = "database_id";
 
     // ChangeDetectedEvent change types and source
     private const string ChangeTypeUpdated = "Updated";
@@ -71,6 +70,11 @@ public class WebhookHandler
             await handler(data);
             return true;
         }
+        catch (InvalidWebhookPayloadException)
+        {
+            // The handler has already logged the reason; nothing was published.
+            return false;
+        }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Error handling webhook: {WebhookType}", webhookType);
@@ -95,29 +99,30 @@ public class WebhookHandler
     /// </summary>
     private void RegisterDefaultHandlers()
     {
+        // Only page_id is required. database_id is not required for page_updated either: the
+        // event is keyed by TaskId alone, and page_created/page_deleted never carry it, so
+        // dropping updates that lack it would lose real changes.
         // Handler for page updates from Notion
         RegisterHandler(PageUpdatedWebhookType, async (data) =>
         {
-            if (data.TryGetValue(PageIdKey, out var pageId) &&
-                data.TryGetValue(DatabaseIdKey, out var databaseId))
+            var pageId = GetPageId(PageUpdatedWebhookType, data);
+            await _eventBus.PublishAsync(new ChangeDetectedEvent
             {
-                await _eventBus.PublishAsync(new ChangeDetectedEvent
-                {
-                    TaskId = Guid.TryParse(pageId.ToString(), out var id) ? id : Guid.NewGuid(),
-                    ChangeType = ChangeTypeUpdated,
-                    Source = ChangeSourceRemote,
-                    ChangedAt = DateTime.UtcNow,
-                    ChangedProperties = data.ToDictionary(p => p.Key, p => (object?)p.Value)
-                });
-            }
+                TaskId = pageId,
+                ChangeType = ChangeTypeUpdated,
+                Source = ChangeSourceRemote,
+                ChangedAt = DateTime.UtcNow,
+                ChangedProperties = data.ToDictionary(p => p.Key, p => (object?)p.Value)
+            });
         });
 
         // Handler for page creations
         RegisterHandler(PageCreatedWebhookType, async (data) =>
         {
+            var pageId = GetPageId(PageCreatedWebhookType, data);
             await _eventBus.PublishAsync(new ChangeDetectedEvent
             {
-                TaskId = Guid.TryParse(data[PageIdKey].ToString(), out var id) ? id : Guid.NewGuid(),
+                TaskId = pageId,
                 ChangeType = ChangeTypeCreated,
                 Source = ChangeSourceRemote,
                 ChangedAt = DateTime.UtcNow,
@@ -128,14 +133,40 @@ public class WebhookHandler
         // Handler for page deletions
         RegisterHandler(PageDeletedWebhookType, async (data) =>
         {
+            var pageId = GetPageId(PageDeletedWebhookType, data);
             await _eventBus.PublishAsync(new ChangeDetectedEvent
             {
-                TaskId = Guid.TryParse(data[PageIdKey].ToString(), out var id) ? id : Guid.NewGuid(),
+                TaskId = pageId,
                 ChangeType = ChangeTypeDeleted,
                 Source = ChangeSourceRemote,
                 ChangedAt = DateTime.UtcNow
             });
         });
+    }
+
+    /// <summary>
+    /// Reads the Notion page id from a webhook payload. Accepts any format
+    /// <see cref="Guid.TryParse(string, out Guid)"/> accepts, including the 32-hex form.
+    /// Throws <see cref="InvalidWebhookPayloadException"/> after logging a warning when the id is
+    /// missing or not a Guid, so the caller publishes nothing.
+    /// </summary>
+    private Guid GetPageId(string webhookType, Dictionary<string, object> data)
+    {
+        if (!data.TryGetValue(PageIdKey, out var value) || !Guid.TryParse(value?.ToString(), out var pageId))
+        {
+            _logger.LogWarning("Webhook {WebhookType} rejected: {PageIdKey} is missing or not a valid Notion id",
+                webhookType, PageIdKey);
+            throw new InvalidWebhookPayloadException();
+        }
+
+        return pageId;
+    }
+
+    /// <summary>
+    /// Signals a payload that failed validation. Caught in <see cref="HandleWebhookAsync"/>, which returns <c>false</c>.
+    /// </summary>
+    private sealed class InvalidWebhookPayloadException : Exception
+    {
     }
 
     /// <summary>
