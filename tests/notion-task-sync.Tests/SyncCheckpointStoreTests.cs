@@ -11,8 +11,11 @@ using NotionTaskSync.Services;
 using FluentAssertions;
 using Moq;
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
+using System.Threading;
 using Xunit;
 
 /// <summary>
@@ -133,5 +136,126 @@ public sealed class SyncCheckpointStoreTests : IDisposable
         // Assert
         checkpoint.LastSuccessfulSyncAt.Should().Be(completedAt);
         checkpoint.AppliedItemKeys.Should().BeEmpty();
+    }
+
+    /// <summary>
+    /// A checkpoint.json cut short by a crash must not make the store throw. It is treated as
+    /// "no cycle has completed", so the sync falls back to a full run instead of never resuming.
+    /// </summary>
+    [Fact]
+    public void LoadCheckpoint_CorruptCheckpointFile_LoadsWithNullTimestamp()
+    {
+        // Arrange
+        var configId = Guid.NewGuid();
+        var statePath = Path.Combine(_directory, $"{configId:N}.checkpoint.json");
+        File.WriteAllText(statePath, "{\"LastSuccessfulSyncAt\":\"2026-12-");
+
+        // Act
+        var checkpoint = _store.LoadCheckpoint(configId);
+
+        // Assert
+        checkpoint.LastSuccessfulSyncAt.Should().BeNull();
+        checkpoint.AppliedItemKeys.Should().BeEmpty();
+    }
+
+    /// <summary>
+    /// A final applied-items line without its trailing newline is a record torn by a crash
+    /// and must be ignored, while the complete lines before it still load.
+    /// </summary>
+    [Fact]
+    public void LoadCheckpoint_TruncatedFinalLine_IsIgnored()
+    {
+        // Arrange
+        var configId = Guid.NewGuid();
+        var appliedPath = Path.Combine(_directory, $"{configId:N}.applied.jsonl");
+        File.WriteAllText(appliedPath, "item-1\nitem-2\nitem-");
+
+        // Act
+        var checkpoint = _store.LoadCheckpoint(configId);
+
+        // Assert
+        checkpoint.AppliedItemKeys.Should().BeEquivalentTo(new[] { "item-1", "item-2" });
+    }
+
+    /// <summary>
+    /// After a torn tail is left behind, the next recorded key must start on its own line
+    /// rather than being concatenated onto the fragment, and the fragment must not load.
+    /// </summary>
+    [Fact]
+    public void MarkItemApplied_AfterTornTail_DoesNotMergeWithFragment()
+    {
+        // Arrange
+        var configId = Guid.NewGuid();
+        var appliedPath = Path.Combine(_directory, $"{configId:N}.applied.jsonl");
+        File.WriteAllText(appliedPath, "item-1\nitem-");
+
+        // Act
+        _store.MarkItemApplied(configId, "item-2");
+        var checkpoint = _store.LoadCheckpoint(configId);
+
+        // Assert
+        checkpoint.AppliedItemKeys.Should().BeEquivalentTo(new[] { "item-1", "item-2" });
+    }
+
+    /// <summary>
+    /// Keys containing a line break cannot be stored one-per-line without being split into
+    /// bogus keys on load, so they are rejected outright and nothing is written.
+    /// </summary>
+    [Theory]
+    [InlineData("item\n2")]
+    [InlineData("item\r2")]
+    public void MarkItemApplied_KeyWithLineBreak_IsRejected(string itemKey)
+    {
+        // Arrange
+        var configId = Guid.NewGuid();
+
+        // Act
+        Action act = () => _store.MarkItemApplied(configId, itemKey);
+
+        // Assert
+        act.Should().Throw<ArgumentException>();
+        _store.LoadCheckpoint(configId).AppliedItemKeys.Should().BeEmpty();
+    }
+
+    /// <summary>
+    /// Writes from several threads for the same configuration must not interleave or fail
+    /// with a sharing violation: every key that was marked must be present afterwards.
+    /// </summary>
+    [Fact]
+    public void MarkItemApplied_ParallelWritersSameConfig_RecordsEveryKey()
+    {
+        // Arrange
+        const int threadCount = 8;
+        const int keysPerThread = 50;
+        var configId = Guid.NewGuid();
+        var gate = new ManualResetEventSlim(initialState: false);
+        var errors = new ConcurrentBag<Exception>();
+
+        var threads = Enumerable.Range(0, threadCount).Select(threadIndex => new Thread(() =>
+        {
+            gate.Wait();
+            try
+            {
+                for (var i = 0; i < keysPerThread; i++)
+                    _store.MarkItemApplied(configId, $"thread-{threadIndex}-key-{i}");
+            }
+            catch (Exception ex)
+            {
+                errors.Add(ex);
+            }
+        })).ToList();
+
+        threads.ForEach(t => t.Start());
+
+        // Act
+        gate.Set();
+        threads.ForEach(t => t.Join());
+
+        // Assert
+        errors.Should().BeEmpty();
+        var expected = Enumerable.Range(0, threadCount)
+            .SelectMany(t => Enumerable.Range(0, keysPerThread).Select(i => $"thread-{t}-key-{i}"))
+            .ToList();
+        _store.LoadCheckpoint(configId).AppliedItemKeys.Should().BeEquivalentTo(expected);
     }
 }
