@@ -426,4 +426,40 @@ public class LocalFileServiceTests : IDisposable
                 Directory.Delete(nonExistentPath, recursive: true);
         }
     }
+
+    /// <summary>
+    /// Tests that a task whose due date includes a time, whose Notion page URL and assignee contain colons,
+    /// survives a save and reload with every metadata value unchanged.
+    /// </summary>
+    [Fact]
+    public async Task SaveAndLoadTaskAsync_WithColonsAndTimeInMetadata_RoundTripsExactly()
+    {
+        // Arrange
+        var task = new DomainTask
+        {
+            Title = "Round trip",
+            Priority = 7,
+            DueDate = new DateTime(2026, 1, 5, 10, 30, 15, DateTimeKind.Unspecified),
+            AssignedTo = "Team: Backend",
+            NotionPageId = "https://www.notion.so/workspace/Task-0123abcd:ef",
+            Tags = "api: v2",
+            Description = "Body text",
+            CreatedAt = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc),
+            UpdatedAt = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc)
+        };
+
+        await _fileService.SaveTaskAsync(task);
+
+        // Act
+        var loaded = await _fileService.LoadTaskAsync(task.LocalFilePath!);
+
+        // Assert
+        loaded.Should().NotBeNull();
+        loaded!.Priority.Should().Be(7);
+        loaded.DueDate.Should().Be(task.DueDate);
+        loaded.AssignedTo.Should().Be("Team: Backend");
+        loaded.NotionPageId.Should().Be("https://www.notion.so/workspace/Task-0123abcd:ef");
+        loaded.Tags.Should().Be("api: v2");
+        loaded.Description.Should().Be("Body text");
+    }
 }

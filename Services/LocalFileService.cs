@@ -12,6 +12,7 @@ using System;
 using System.IO;
 using System.Text;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 
 /// <summary>
@@ -246,7 +247,15 @@ public class LocalFileService
         sb.AppendLine($"- **Priority**: {task.Priority}");
 
         if (task.DueDate.HasValue)
-            sb.AppendLine($"- **Due Date**: {task.DueDate:yyyy-MM-dd}");
+        {
+            // Date-only values keep the short form; a time component is written in round-trip form.
+            var dueDate = task.DueDate.Value;
+            var formattedDueDate = dueDate.TimeOfDay == TimeSpan.Zero
+                ? dueDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
+                : dueDate.ToString("O", CultureInfo.InvariantCulture);
+
+            sb.AppendLine($"- **Due Date**: {formattedDueDate}");
+        }
 
         if (!string.IsNullOrEmpty(task.AssignedTo))
             sb.AppendLine($"- **Assigned To**: {task.AssignedTo}");
@@ -341,37 +350,57 @@ public class LocalFileService
     {
         if (line.Contains("**Status**:"))
         {
-            var status = line.Split(':')[1].Trim();
+            var status = GetMetadataValue(line, "Status");
 
             if (Enum.TryParse<TaskStatus>(status, out var parsedStatus))
                 task.Status = parsedStatus;
         }
         else if (line.Contains("**Priority**:"))
         {
-            var priority = line.Split(':')[1].Trim();
+            var priority = GetMetadataValue(line, "Priority");
 
             if (int.TryParse(priority, out var parsedPriority))
                 task.Priority = parsedPriority;
         }
         else if (line.Contains("**Due Date**:"))
         {
-            var dueDate = line.Split(':')[1].Trim();
+            var dueDate = GetMetadataValue(line, "Due Date");
 
-            if (DateTime.TryParse(dueDate, out var parsedDate))
+            if (DateTime.TryParse(dueDate, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var parsedDate))
                 task.DueDate = parsedDate;
         }
         else if (line.Contains("**Assigned To**:"))
         {
-            task.AssignedTo = line.Split(':')[1].Trim();
+            task.AssignedTo = GetMetadataValue(line, "Assigned To");
         }
         else if (line.Contains("**Notion Page**:"))
         {
-            task.NotionPageId = line.Split(':')[1].Trim();
+            task.NotionPageId = GetMetadataValue(line, "Notion Page");
         }
         else if (line.Contains("**Tags**:"))
         {
-            task.Tags = line.Split(':')[1].Trim();
+            task.Tags = GetMetadataValue(line, "Tags");
         }
+    }
+
+    /// <summary>
+    /// Returns the trimmed value that follows the first colon after the <c>**label**</c> marker.
+    /// Colons inside the value (e.g. times or URLs) are preserved.
+    /// </summary>
+    /// <param name="line">A metadata line in the form <c>- **Label**: value</c>.</param>
+    /// <param name="label">The label text between the bold markers.</param>
+    /// <returns>The trimmed value, or an empty string when the marker or its colon is missing.</returns>
+    private static string GetMetadataValue(string line, string label)
+    {
+        var marker = $"**{label}**";
+        var markerIndex = line.IndexOf(marker, StringComparison.Ordinal);
+
+        if (markerIndex < 0)
+            return string.Empty;
+
+        var colonIndex = line.IndexOf(':', markerIndex + marker.Length);
+
+        return colonIndex < 0 ? string.Empty : line.Substring(colonIndex + 1).Trim();
     }
 
     /// <summary>
