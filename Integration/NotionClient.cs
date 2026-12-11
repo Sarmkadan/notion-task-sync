@@ -98,6 +98,10 @@ public sealed class NotionClient : IDisposable
             startCursor = hasMore && response.TryGetProperty("next_cursor", out var nc)
                 ? nc.GetString()
                 : null;
+
+            // Without a cursor, the next request would return the first page again.
+            if (hasMore && string.IsNullOrEmpty(startCursor))
+                throw new NotionApiException("Notion returned has_more=true without a next_cursor; aborting pagination.");
         }
 
         _logger.LogDebug("Queried database {DatabaseId}: {Count} pages total", databaseId, allResults.Count);

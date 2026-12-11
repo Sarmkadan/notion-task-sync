@@ -155,6 +155,10 @@ public class NotionApiService
                     startCursor = hasMore && root.TryGetProperty("next_cursor", out var cursorElement) && cursorElement.ValueKind == JsonValueKind.String
                         ? cursorElement.GetString() ?? string.Empty
                         : string.Empty;
+
+                    // Without a cursor, the next request would return the first page again.
+                    if (hasMore && string.IsNullOrEmpty(startCursor))
+                        throw new NotionApiException("Notion returned has_more=true without a next_cursor; aborting pagination.");
                 }
                 finally
                 {
@@ -243,6 +247,10 @@ public class NotionApiService
                     startCursor = hasMore && root.TryGetProperty("next_cursor", out var cursorElement) && cursorElement.ValueKind == JsonValueKind.String
                         ? cursorElement.GetString() ?? string.Empty
                         : string.Empty;
+
+                    // Without a cursor, the next request would return the first page again.
+                    if (hasMore && string.IsNullOrEmpty(startCursor))
+                        throw new NotionApiException("Notion returned has_more=true without a next_cursor; aborting pagination.");
                 }
                 finally
                 {
@@ -598,8 +606,17 @@ public class NotionApiService
             using var request = requestFactory();
             var response = await _httpClient.SendAsync(request).ConfigureAwait(false);
 
-            if (response.StatusCode != HttpStatusCode.TooManyRequests || attempt >= MaxRateLimitRetries)
+            if (response.StatusCode != HttpStatusCode.TooManyRequests)
                 return response;
+
+            // Throw rather than return the 429: callers treat a non-success response as "no content",
+            // which would make a throttled listing look like a complete, shorter database.
+            if (attempt >= MaxRateLimitRetries)
+            {
+                response.Dispose();
+                throw new NotionApiException(
+                    $"Notion API rate limit not cleared after {MaxRateLimitRetries} retries (HTTP 429).");
+            }
 
             var delay = GetRetryAfterDelay(response) ?? DefaultRateLimitDelay;
             response.Dispose();

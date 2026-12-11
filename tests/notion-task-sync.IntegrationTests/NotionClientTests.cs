@@ -166,9 +166,83 @@ public sealed class NotionClientTests : IDisposable
         sent["Due"]!["date"]!["start"]!.GetValue<string>().Should().Be("2026-10-30");
     }
 
+    [Fact]
+    public async Task QueryDatabaseAsync_ThreePages_ReturnsAllResultsAndSendsEachCursor()
+    {
+        _notion.EnqueueJson(HttpStatusCode.OK, QueryPageJson(hasMore: true, nextCursor: "cursor-page-2", "page-1", "page-2"));
+        _notion.EnqueueJson(HttpStatusCode.OK, QueryPageJson(hasMore: true, nextCursor: "cursor-page-3", "page-3", "page-4"));
+        _notion.EnqueueJson(HttpStatusCode.OK, QueryPageJson(hasMore: false, nextCursor: null, "page-5"));
+
+        var pages = await _client.QueryDatabaseAsync(DatabaseId);
+
+        pages.Select(p => ((JsonElement)p["id"]!).GetString()).Should().Equal("page-1", "page-2", "page-3", "page-4", "page-5");
+
+        _notion.Requests.Should().HaveCount(3);
+        _notion.Requests.Select(r => JsonNode.Parse(r.Body)!["start_cursor"]?.GetValue<string>())
+            .Should().Equal(null, "cursor-page-2", "cursor-page-3");
+    }
+
+    [Fact]
+    public async Task QueryDatabaseAsync_HasMoreWithoutNextCursor_StopsInsteadOfRequestingForever()
+    {
+        _notion.EnqueueJson(HttpStatusCode.OK, QueryPageJson(hasMore: true, nextCursor: null, "page-1"));
+
+        Func<Task> act = () => _client.QueryDatabaseAsync(DatabaseId);
+
+        await act.Should().ThrowAsync<NotionApiException>().WithMessage("*next_cursor*");
+        _notion.Requests.Should().HaveCount(1, "re-querying without a cursor would return the first page again");
+    }
+
+    [Fact]
+    public async Task QueryDatabaseAsync_RateLimitedOnceWithRetryAfter_RetriesOnceAndSucceeds()
+    {
+        _notion.EnqueueJson(HttpStatusCode.TooManyRequests, RateLimitJson, retryAfterSeconds: 1);
+        _notion.EnqueueJson(HttpStatusCode.OK, QueryPageJson(hasMore: false, nextCursor: null, "page-1"));
+
+        var stopwatch = Stopwatch.StartNew();
+        var pages = await _client.QueryDatabaseAsync(DatabaseId);
+        stopwatch.Stop();
+
+        pages.Should().HaveCount(1);
+        _notion.Requests.Should().HaveCount(2, "one throttled attempt and one retry");
+        stopwatch.Elapsed.Should().BeGreaterThanOrEqualTo(TimeSpan.FromMilliseconds(900),
+            "the client must wait for the Retry-After delay before the retry");
+    }
+
+    [Fact]
+    public async Task QueryDatabaseAsync_RateLimitedWithoutRetryAfter_WaitsFallbackDelayBeforeRetry()
+    {
+        _notion.EnqueueJson(HttpStatusCode.TooManyRequests, RateLimitJson);
+        _notion.EnqueueJson(HttpStatusCode.OK, QueryPageJson(hasMore: false, nextCursor: null, "page-1"));
+
+        var stopwatch = Stopwatch.StartNew();
+        var pages = await _client.QueryDatabaseAsync(DatabaseId);
+        stopwatch.Stop();
+
+        pages.Should().HaveCount(1);
+        _notion.Requests.Should().HaveCount(2);
+        stopwatch.Elapsed.Should().BeGreaterThanOrEqualTo(TimeSpan.FromMilliseconds(900),
+            "without Retry-After the client falls back to its one-second default delay");
+    }
+
+    [Fact]
+    public async Task QueryDatabaseAsync_RateLimitedOnEveryAttempt_GivesUpAfterThreeRetries()
+    {
+        // Retry-After: 0 keeps the retries instant; the delay itself is covered by the tests above.
+        for (var i = 0; i < 4; i++)
+            _notion.EnqueueJson(HttpStatusCode.TooManyRequests, RateLimitJson, retryAfterSeconds: 0);
+
+        Func<Task> act = () => _client.QueryDatabaseAsync(DatabaseId);
+
+        await act.Should().ThrowAsync<HttpRequestException>().WithMessage("*429*");
+        _notion.Requests.Should().HaveCount(4, "the initial attempt plus three retries");
+    }
+
     // The TaskProperty constructor does not set its required members, so they are set in the initializer too.
     private static TaskProperty LocalProperty(string name, string value, PropertyDataType dataType) =>
         new(name, value, dataType) { PropertyName = name, TaskId = Guid.NewGuid() };
+
+    private const string RateLimitJson = "{\"object\":\"error\",\"status\":429,\"code\":\"rate_limited\"}";
 
     private static string PageJson(string pageId) =>
         JsonSerializer.Serialize(new { @object = "page", id = pageId });
