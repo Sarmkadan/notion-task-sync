@@ -750,4 +750,330 @@ public class ConflictResolutionTests
         manualResults.Should().OnlyContain(r => r.Status == ResolutionStatus.PendingReview);
         manualResults.Should().OnlyContain(r => r.ResolutionMethod == ResolutionMethod.Manual);
     }
+
+    /// <summary>
+    /// Width of the window in which the service treats two timestamps as a tie.
+    /// Differences up to and including this value resolve to the Notion value.
+    /// </summary>
+    private static readonly TimeSpan TieWindow = TimeSpan.FromMilliseconds(1);
+
+    /// <summary>
+    /// Smallest possible step above <see cref="TieWindow"/>, one tick (100 ns).
+    /// </summary>
+    private static readonly TimeSpan JustBeyondTieWindow = TieWindow + TimeSpan.FromTicks(1);
+
+    private static readonly DateTime BaseInstant = new(2024, 1, 1, 12, 0, 0, DateTimeKind.Utc);
+
+    /// <summary>
+    /// Builds a conflict carrying only the fields the timestamp-based paths read.
+    /// </summary>
+    private static ConflictResolution CreateTimedConflict(
+        string? localValue,
+        string? notionValue,
+        DateTime? localModifiedAt,
+        DateTime? notionModifiedAt)
+    {
+        return new ConflictResolution
+        {
+            TaskId = Guid.NewGuid(),
+            LocalValue = localValue,
+            NotionValue = notionValue,
+            LocalModifiedAt = localModifiedAt,
+            NotionModifiedAt = notionModifiedAt,
+            ConflictType = ConflictType.ConcurrentModification
+        };
+    }
+
+    /// <summary>
+    /// Resolves one conflict through either the Newest strategy (<c>ResolveWith</c>) or the
+    /// LastWrite strategy (<c>ResolveConflictsAsync</c>). The two paths duplicate the timestamp
+    /// logic, so every timestamp scenario is run through both.
+    /// </summary>
+    private static async System.Threading.Tasks.Task<ConflictResolution> ResolveOnPathAsync(
+        ConflictResolutionService service,
+        ConflictResolution conflict,
+        bool viaNewestStrategy)
+    {
+        if (viaNewestStrategy)
+        {
+            return service.ResolveWith(conflict, ConflictStrategy.Newest);
+        }
+
+        var results = await service.ResolveConflictsAsync(
+            new List<ConflictResolution> { conflict },
+            ConflictResolutionStrategy.LastWrite);
+
+        return results[0];
+    }
+
+    /// <summary>
+    /// Tests that exactly equal timestamps resolve to the Notion value via the tie-break, on both paths.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async System.Threading.Tasks.Task TimestampResolution_WhenTimestampsAreExactlyEqual_TieBreaksToNotion(bool viaNewestStrategy)
+    {
+        // Arrange
+        var service = new ConflictResolutionService(new Mock<IChangeLogRepository>().Object);
+        var conflict = CreateTimedConflict("local value", "notion value", BaseInstant, BaseInstant);
+
+        // Act
+        var result = await ResolveOnPathAsync(service, conflict, viaNewestStrategy);
+
+        // Assert
+        result.Status.Should().Be(ResolutionStatus.Resolved);
+        result.ResolutionMethod.Should().Be(ResolutionMethod.LastWrite);
+        result.ResolvedValue.Should().Be("notion value");
+        result.ResolutionNotes.Should().Contain("tie-break");
+        result.ResolutionNotes.Should().Contain("difference: 0ms");
+    }
+
+    /// <summary>
+    /// Tests that a local timestamp exactly one tie window newer than Notion is still a tie, so Notion wins.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async System.Threading.Tasks.Task TimestampResolution_WhenLocalNewerByExactlyTieWindow_TieBreaksToNotion(bool viaNewestStrategy)
+    {
+        // Arrange
+        var service = new ConflictResolutionService(new Mock<IChangeLogRepository>().Object);
+        var conflict = CreateTimedConflict("local value", "notion value",
+            BaseInstant + TieWindow, BaseInstant);
+
+        // Act
+        var result = await ResolveOnPathAsync(service, conflict, viaNewestStrategy);
+
+        // Assert
+        result.ResolvedValue.Should().Be("notion value");
+        result.ResolutionNotes.Should().Contain("tie-break");
+        result.ResolutionNotes.Should().Contain("difference: 1ms");
+    }
+
+    /// <summary>
+    /// Tests that a local timestamp one tick beyond the tie window is treated as newer, so local wins.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async System.Threading.Tasks.Task TimestampResolution_WhenLocalNewerByJustBeyondTieWindow_LocalWins(bool viaNewestStrategy)
+    {
+        // Arrange
+        var service = new ConflictResolutionService(new Mock<IChangeLogRepository>().Object);
+        var conflict = CreateTimedConflict("local value", "notion value",
+            BaseInstant + JustBeyondTieWindow, BaseInstant);
+
+        // Act
+        var result = await ResolveOnPathAsync(service, conflict, viaNewestStrategy);
+
+        // Assert
+        result.ResolvedValue.Should().Be("local value");
+        result.ResolutionNotes.Should().Contain("Local value is newer");
+        result.ResolutionNotes.Should().Contain("Discarded Notion value: \"notion value\"");
+        result.ResolutionNotes.Should().NotContain("tie-break");
+    }
+
+    /// <summary>
+    /// Tests that a Notion timestamp exactly one tie window newer than local is still a tie, so Notion wins.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async System.Threading.Tasks.Task TimestampResolution_WhenNotionNewerByExactlyTieWindow_TieBreaksToNotion(bool viaNewestStrategy)
+    {
+        // Arrange
+        var service = new ConflictResolutionService(new Mock<IChangeLogRepository>().Object);
+        var conflict = CreateTimedConflict("local value", "notion value",
+            BaseInstant, BaseInstant + TieWindow);
+
+        // Act
+        var result = await ResolveOnPathAsync(service, conflict, viaNewestStrategy);
+
+        // Assert
+        result.ResolvedValue.Should().Be("notion value");
+        result.ResolutionNotes.Should().Contain("tie-break");
+        result.ResolutionNotes.Should().Contain("difference: 1ms");
+    }
+
+    /// <summary>
+    /// Tests that a Notion timestamp one tick beyond the tie window is treated as newer, so Notion wins
+    /// through the timestamp rule rather than the tie-break.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async System.Threading.Tasks.Task TimestampResolution_WhenNotionNewerByJustBeyondTieWindow_NotionWinsByTimestamp(bool viaNewestStrategy)
+    {
+        // Arrange
+        var service = new ConflictResolutionService(new Mock<IChangeLogRepository>().Object);
+        var conflict = CreateTimedConflict("local value", "notion value",
+            BaseInstant, BaseInstant + JustBeyondTieWindow);
+
+        // Act
+        var result = await ResolveOnPathAsync(service, conflict, viaNewestStrategy);
+
+        // Assert
+        result.ResolvedValue.Should().Be("notion value");
+        result.ResolutionNotes.Should().Contain("Notion value is newer");
+        result.ResolutionNotes.Should().Contain("Discarded local value: \"local value\"");
+        result.ResolutionNotes.Should().NotContain("tie-break");
+    }
+
+    /// <summary>
+    /// Tests that a local deletion (empty local value) newer than the Notion edit wins, leaving an empty resolved value.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async System.Threading.Tasks.Task TimestampResolution_WhenLocalDeletionIsNewerThanNotionEdit_DeletionWins(bool viaNewestStrategy)
+    {
+        // Arrange
+        var service = new ConflictResolutionService(new Mock<IChangeLogRepository>().Object);
+        var conflict = CreateTimedConflict(string.Empty, "notion edited value",
+            BaseInstant + TimeSpan.FromMinutes(5), BaseInstant);
+
+        // Act
+        var result = await ResolveOnPathAsync(service, conflict, viaNewestStrategy);
+
+        // Assert
+        result.Status.Should().Be(ResolutionStatus.Resolved);
+        result.ResolvedValue.Should().BeEmpty();
+        result.ResolutionNotes.Should().Contain("Local value is newer");
+        result.ResolutionNotes.Should().Contain("Discarded Notion value: \"notion edited value\"");
+    }
+
+    /// <summary>
+    /// Tests that a local deletion older than the Notion edit loses, so the Notion edit is applied.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async System.Threading.Tasks.Task TimestampResolution_WhenLocalDeletionIsOlderThanNotionEdit_NotionEditWins(bool viaNewestStrategy)
+    {
+        // Arrange
+        var service = new ConflictResolutionService(new Mock<IChangeLogRepository>().Object);
+        var conflict = CreateTimedConflict(string.Empty, "notion edited value",
+            BaseInstant, BaseInstant + TimeSpan.FromMinutes(5));
+
+        // Act
+        var result = await ResolveOnPathAsync(service, conflict, viaNewestStrategy);
+
+        // Assert
+        result.ResolvedValue.Should().Be("notion edited value");
+        result.ResolutionNotes.Should().Contain("Notion value is newer");
+    }
+
+    /// <summary>
+    /// Tests that a local deletion with the same timestamp as the Notion edit falls into the tie-break and the Notion edit wins.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async System.Threading.Tasks.Task TimestampResolution_WhenLocalDeletionAndNotionEditShareTimestamp_TieBreaksToNotionEdit(bool viaNewestStrategy)
+    {
+        // Arrange
+        var service = new ConflictResolutionService(new Mock<IChangeLogRepository>().Object);
+        var conflict = CreateTimedConflict(string.Empty, "notion edited value", BaseInstant, BaseInstant);
+
+        // Act
+        var result = await ResolveOnPathAsync(service, conflict, viaNewestStrategy);
+
+        // Assert
+        result.ResolvedValue.Should().Be("notion edited value");
+        result.ResolutionNotes.Should().Contain("tie-break");
+    }
+
+    /// <summary>
+    /// Tests that a Notion deletion (empty Notion value) newer than the local edit wins, and that the
+    /// discarded local edit is written to the change log on the LastWrite path.
+    /// </summary>
+    [Fact]
+    public async System.Threading.Tasks.Task ResolveConflictsAsync_WhenNotionDeletionIsNewerThanLocalEdit_DeletionWinsAndLocalEditIsLogged()
+    {
+        // Arrange
+        var mockRepo = new Mock<IChangeLogRepository>();
+        var service = new ConflictResolutionService(mockRepo.Object);
+        var conflict = CreateTimedConflict("local edited value", string.Empty,
+            BaseInstant, BaseInstant + TimeSpan.FromMinutes(5));
+
+        // Act
+        var results = await service.ResolveConflictsAsync(
+            new List<ConflictResolution> { conflict },
+            ConflictResolutionStrategy.LastWrite);
+
+        // Assert
+        results[0].ResolvedValue.Should().BeEmpty();
+        results[0].ResolutionNotes.Should().Contain("Notion value is newer");
+        mockRepo.Verify(
+            r => r.AddAsync(It.Is<ChangeLog>(c =>
+                c.ChangeType == "LocalChangeDiscarded" && c.OldValue == "local edited value")),
+            Times.Once);
+    }
+
+    /// <summary>
+    /// Tests that a local timestamp of the same instant expressed as Local kind ties with the Utc Notion timestamp.
+    /// Comparing raw ticks would ignore the offset and pick a side on any non-UTC machine.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async System.Threading.Tasks.Task TimestampResolution_WhenSameInstantHasDifferentKinds_TieBreaksToNotion(bool viaNewestStrategy)
+    {
+        // Arrange
+        var service = new ConflictResolutionService(new Mock<IChangeLogRepository>().Object);
+        var conflict = CreateTimedConflict("local value", "notion value",
+            BaseInstant.ToLocalTime(), BaseInstant);
+
+        // Act
+        var result = await ResolveOnPathAsync(service, conflict, viaNewestStrategy);
+
+        // Assert
+        result.ResolvedValue.Should().Be("notion value");
+        result.ResolutionNotes.Should().Contain("tie-break");
+    }
+
+    /// <summary>
+    /// Tests that a Local-kind local timestamp five minutes later in real time than a Utc Notion timestamp wins,
+    /// regardless of the machine's UTC offset.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async System.Threading.Tasks.Task TimestampResolution_WhenLocalKindTimestampIsNewerInstant_LocalWins(bool viaNewestStrategy)
+    {
+        // Arrange
+        var service = new ConflictResolutionService(new Mock<IChangeLogRepository>().Object);
+        var conflict = CreateTimedConflict("local value", "notion value",
+            (BaseInstant + TimeSpan.FromMinutes(5)).ToLocalTime(), BaseInstant);
+
+        // Act
+        var result = await ResolveOnPathAsync(service, conflict, viaNewestStrategy);
+
+        // Assert
+        result.ResolvedValue.Should().Be("local value");
+        result.ResolutionNotes.Should().Contain("Local value is newer");
+    }
+
+    /// <summary>
+    /// Tests that a Utc Notion timestamp five minutes later in real time than a Local-kind local timestamp wins,
+    /// regardless of the machine's UTC offset.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async System.Threading.Tasks.Task TimestampResolution_WhenNotionTimestampIsNewerInstantAcrossKinds_NotionWins(bool viaNewestStrategy)
+    {
+        // Arrange
+        var service = new ConflictResolutionService(new Mock<IChangeLogRepository>().Object);
+        var conflict = CreateTimedConflict("local value", "notion value",
+            BaseInstant.ToLocalTime(), BaseInstant + TimeSpan.FromMinutes(5));
+
+        // Act
+        var result = await ResolveOnPathAsync(service, conflict, viaNewestStrategy);
+
+        // Assert
+        result.ResolvedValue.Should().Be("notion value");
+        result.ResolutionNotes.Should().Contain("Notion value is newer");
+    }
 }

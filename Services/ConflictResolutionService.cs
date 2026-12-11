@@ -115,8 +115,8 @@ public class ConflictResolutionService
     /// <returns>The resolved conflict.</returns>
     private ConflictResolution ResolveByLastWrite(ConflictResolution conflict)
     {
-        var localTimestamp = conflict.LocalModifiedAt ?? DateTime.MinValue;
-        var notionTimestamp = conflict.NotionModifiedAt ?? DateTime.MinValue;
+        var localTimestamp = ToComparableUtc(conflict.LocalModifiedAt);
+        var notionTimestamp = ToComparableUtc(conflict.NotionModifiedAt);
 
         var timestampDifference = Math.Abs((notionTimestamp - localTimestamp).TotalMilliseconds);
 
@@ -322,6 +322,21 @@ public class ConflictResolutionService
     }
 
     /// <summary>
+    /// Converts a modification timestamp to a UTC value so that timestamps can be compared by instant.
+    /// <see cref="DateTimeKind.Local"/> values are converted; <c>Utc</c> and <c>Unspecified</c> values
+    /// are used as-is, and a missing timestamp maps to <see cref="DateTime.MinValue"/>.
+    /// </summary>
+    private static DateTime ToComparableUtc(DateTime? timestamp)
+    {
+        if (timestamp is not { } value)
+        {
+            return DateTime.MinValue;
+        }
+
+        return value.Kind == DateTimeKind.Local ? value.ToUniversalTime() : value;
+    }
+
+    /// <summary>
     /// Resolves conflict by using the newest value based on modification timestamps.
     /// When timestamps are equal (within clock skew tolerance), uses the configured tie-break rule.
     /// </summary>
@@ -329,8 +344,8 @@ public class ConflictResolutionService
     /// <returns>The resolved conflict.</returns>
     private ConflictResolution ResolveWithNewest(ConflictResolution conflict)
     {
-        var localTimestamp = conflict.LocalModifiedAt ?? DateTime.MinValue;
-        var notionTimestamp = conflict.NotionModifiedAt ?? DateTime.MinValue;
+        var localTimestamp = ToComparableUtc(conflict.LocalModifiedAt);
+        var notionTimestamp = ToComparableUtc(conflict.NotionModifiedAt);
 
         var timestampDifference = Math.Abs((notionTimestamp - localTimestamp).TotalMilliseconds);
 
